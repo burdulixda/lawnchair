@@ -225,7 +225,9 @@ class LawnchairIconProvider @Inject constructor(
                 val raw = res.getDrawableForDensity(resId, iconDpi, null)
                     ?: throw Resources.NotFoundException("Clock drawable $resId not found")
                 DarkAdaptiveIconTransformer.transformClockAdaptiveIcon(
-                    CustomAdaptiveIconDrawable.wrapNonNull(raw),
+                    context = context,
+                    drawable = CustomAdaptiveIconDrawable.wrapNonNull(raw),
+                    iconDpi = iconDpi,
                 )
             }
         } catch (t: Throwable) {

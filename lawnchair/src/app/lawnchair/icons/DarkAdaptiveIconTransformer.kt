@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -57,6 +59,7 @@ object DarkAdaptiveIconTransformer {
         val meanLightness: Float,
         val meanChroma: Float,
         val dominantColor: Int,
+        val uniformRatio: Float,
     )
 
     private data class FgStats(
@@ -67,6 +70,10 @@ object DarkAdaptiveIconTransformer {
         val darkChromaticRatio: Float,
         val neutralRatio: Float,
         val colorfulRatio: Float,
+        val meanValue: Float,
+        val meanLightness: Float,
+        val meanChroma: Float,
+        val meanColor: Int,
         val borderUniformLight: Boolean,
         val borderMedianColor: Int,
         val borderIsDark: Boolean,
@@ -98,15 +105,22 @@ object DarkAdaptiveIconTransformer {
      * Darkens a clock adaptive icon while preserving its [LayerDrawable] foreground so
      * [com.android.launcher3.icons.ClockDrawableWrapper] continues animating live clock hands.
      */
-    fun transformClockAdaptiveIcon(drawable: Drawable): Drawable {
+    fun transformClockAdaptiveIcon(
+        context: Context,
+        drawable: Drawable,
+        iconDpi: Int,
+    ): Drawable {
         return try {
             val adaptive = drawable as? AdaptiveIconDrawable ?: return drawable
             val bg = adaptive.background ?: return drawable
             val fg = adaptive.foreground ?: return drawable
 
             val bgBitmap = renderAdaptiveVisibleViewport(bg, ANALYSIS_SIZE)
-            val bgStats = try {
-                analyzeBackground(bgBitmap)
+            val bgStats: BgStats
+            val bgFgStats: FgStats
+            try {
+                bgStats = analyzeBackground(bgBitmap)
+                bgFgStats = analyzeForeground(bgBitmap)
             } finally {
                 bgBitmap.recycle()
             }
@@ -115,7 +129,17 @@ object DarkAdaptiveIconTransformer {
                 return drawable
             }
 
-            val darkBg = if (bgStats.category == BgCategory.BRAND_COLOR && bgStats.meanLightness < 0.72f) {
+            val darkBg = if (bgFgStats.borderUniformLight && bgFgStats.whiteRatio >= 0.25f && bgFgStats.colorfulRatio >= 0.15f) {
+                // Clock icons like Google Clock draw a colored circular clock dial on a white
+                // background layer. Replace the white exterior with our dark charcoal gradient
+                // and darken the dial itself so the clock face stays clearly visible.
+                createDarkClockFaceBackground(
+                    context = context,
+                    bg = bg,
+                    borderColor = bgFgStats.borderMedianColor,
+                    renderSize = computeRenderSize(iconDpi),
+                ) ?: DarkIconPlateDrawable()
+            } else if (bgStats.category == BgCategory.BRAND_COLOR && bgStats.meanLightness < 0.72f) {
                 createTintedDarkPlate(bgStats.dominantColor)
             } else {
                 DarkIconPlateDrawable()
@@ -136,6 +160,69 @@ object DarkAdaptiveIconTransformer {
             Log.w(TAG, "Failed to transform clock icon", t)
             drawable
         }
+    }
+
+    private fun createDarkClockFaceBackground(
+        context: Context,
+        bg: Drawable,
+        borderColor: Int,
+        renderSize: Int,
+    ): Drawable? {
+        val bitmap = renderDrawableToSquare(bg, renderSize)
+        val pixels = IntArray(renderSize * renderSize)
+        bitmap.getPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+
+        val inset = renderSize / 6
+        val stripped = stripUniformLightBorder(pixels, renderSize, borderColor, inset)
+        if (!stripped) {
+            bitmap.recycle()
+            return null
+        }
+
+        val topR = Color.red(DarkIconPlateDrawable.DEFAULT_TOP_COLOR)
+        val topG = Color.green(DarkIconPlateDrawable.DEFAULT_TOP_COLOR)
+        val topB = Color.blue(DarkIconPlateDrawable.DEFAULT_TOP_COLOR)
+        val botR = Color.red(DarkIconPlateDrawable.DEFAULT_BOTTOM_COLOR)
+        val botG = Color.green(DarkIconPlateDrawable.DEFAULT_BOTTOM_COLOR)
+        val botB = Color.blue(DarkIconPlateDrawable.DEFAULT_BOTTOM_COLOR)
+        val vpSpan = (renderSize - 2 * inset).coerceAtLeast(1).toFloat()
+        val hsl = FloatArray(3)
+
+        for (y in 0 until renderSize) {
+            val t = ((y - inset) / vpSpan).coerceIn(0f, 1f)
+            val plateR = (topR + (botR - topR) * t).roundToInt()
+            val plateG = (topG + (botG - topG) * t).roundToInt()
+            val plateB = (topB + (botB - topB) * t).roundToInt()
+            val rowOffset = y * renderSize
+            for (x in 0 until renderSize) {
+                val idx = rowOffset + x
+                val p = pixels[idx]
+                val a = Color.alpha(p)
+                if (a == 0) {
+                    pixels[idx] = Color.rgb(plateR, plateG, plateB)
+                    continue
+                }
+                ColorUtils.colorToHSL(p, hsl)
+                // Darken the circular clock dial while keeping its subtle brand tint.
+                val dialL = (0.20f + hsl[2] * 0.14f).coerceIn(0.20f, 0.34f)
+                val dialS = min(hsl[1] * 0.55f, 0.45f)
+                hsl[1] = dialS
+                hsl[2] = dialL
+                val dialRgb = ColorUtils.HSLToColor(hsl)
+                if (a >= 250) {
+                    pixels[idx] = dialRgb
+                } else {
+                    val af = a / 255f
+                    val outR = (Color.red(dialRgb) * af + plateR * (1f - af)).roundToInt().coerceIn(0, 255)
+                    val outG = (Color.green(dialRgb) * af + plateG * (1f - af)).roundToInt().coerceIn(0, 255)
+                    val outB = (Color.blue(dialRgb) * af + plateB * (1f - af)).roundToInt().coerceIn(0, 255)
+                    pixels[idx] = Color.rgb(outR, outG, outB)
+                }
+            }
+        }
+
+        bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+        return BitmapDrawable(context.resources, bitmap)
     }
 
     private fun adjustDarkClockLayers(layerDrawable: LayerDrawable) {
@@ -160,6 +247,11 @@ object DarkAdaptiveIconTransformer {
                     ),
                 )
                 child.mutate().colorFilter = ColorMatrixColorFilter(invertMatrix)
+            } else if (stats.meanValue < 0.44f && stats.meanLightness < 0.36f) {
+                // Dark chromatic clock hands (e.g. Google Clock's deep navy hour hand #191F4E):
+                // lift into a bright legible version of the same brand hue.
+                val lifted = boostBrandColorForDarkPlate(stats.meanColor)
+                child.mutate().colorFilter = PorterDuffColorFilter(lifted, PorterDuff.Mode.SRC_IN)
             }
         }
     }
@@ -225,6 +317,7 @@ object DarkAdaptiveIconTransformer {
             meanLightness = 1f,
             meanChroma = 0f,
             dominantColor = Color.WHITE,
+            uniformRatio = 1f,
         )
 
         return when (effectiveBgStats.category) {
@@ -254,6 +347,24 @@ object DarkAdaptiveIconTransformer {
                     )
                     CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), projectedFg, mono)
                 } else {
+                    // Handle apps (like BOG) that bake a solid plate matching the exact uniform
+                    // brand background color into their foreground layer alongside a white/neutral logo.
+                    if (effectiveBgStats.uniformRatio >= 0.85f && bg != null) {
+                        val strippedAndProjected = extractBgMatchedPlateAndProject(
+                            context = context,
+                            fg = fg,
+                            dominantBgColor = effectiveBgStats.dominantColor,
+                            renderSize = renderSize,
+                        )
+                        if (strippedAndProjected != null) {
+                            return CustomAdaptiveIconDrawable(
+                                DarkIconPlateDrawable(),
+                                strippedAndProjected,
+                                mono,
+                            )
+                        }
+                    }
+
                     val plate = if (effectiveBgStats.meanLightness >= 0.72f) {
                         DarkIconPlateDrawable()
                     } else {
@@ -523,6 +634,136 @@ object DarkAdaptiveIconTransformer {
             }
         }
         return true
+    }
+
+    /**
+     * Handles icons whose foreground duplicates a solid uniform brand-colored plate (matching the
+     * adaptive background layer) around a neutral/white glyph (e.g. Bank of Georgia).
+     * Strips the redundant background-colored plate and interior cutouts, de-mattes anti-aliased
+     * transition edges smoothly, and projects the brand color onto the remaining glyph.
+     */
+    private fun extractBgMatchedPlateAndProject(
+        context: Context,
+        fg: Drawable,
+        dominantBgColor: Int,
+        renderSize: Int,
+    ): Drawable? {
+        val bitmap = renderDrawableToSquare(fg, renderSize)
+        val total = renderSize * renderSize
+        val pixels = IntArray(total)
+        bitmap.getPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+
+        val br = Color.red(dominantBgColor)
+        val bg = Color.green(dominantBgColor)
+        val bb = Color.blue(dominantBgColor)
+        val inset = renderSize / 6
+        val minBound = inset
+        val maxBound = renderSize - 1 - inset
+
+        var visibleTotal = 0
+        var opaqueCount = 0
+        var bgMatchedCount = 0
+        var remainingCount = 0
+        var remainingNeutralCount = 0
+        var remainingWhiteCount = 0
+        var remainingDarkCount = 0
+        var outerBgTouchCount = 0
+
+        for (y in minBound..maxBound) {
+            val row = y * renderSize
+            for (x in minBound..maxBound) {
+                visibleTotal++
+                val idx = row + x
+                val p = pixels[idx]
+                val a = Color.alpha(p)
+                if (a < 48) continue
+                opaqueCount++
+
+                val dist = manhattanRgb(p, br, bg, bb)
+                if (dist <= 45) {
+                    bgMatchedCount++
+                    val touchesTransparent = x == 0 || x == renderSize - 1 || y == 0 || y == renderSize - 1 ||
+                        Color.alpha(pixels[idx - 1]) < 32 ||
+                        Color.alpha(pixels[idx + 1]) < 32 ||
+                        Color.alpha(pixels[idx - renderSize]) < 32 ||
+                        Color.alpha(pixels[idx + renderSize]) < 32
+                    if (touchesTransparent) {
+                        outerBgTouchCount++
+                    }
+                } else {
+                    remainingCount++
+                    val chroma = pixelChroma(p)
+                    val l = pixelLightness(p)
+                    if (chroma <= 0.22f) {
+                        remainingNeutralCount++
+                        if (l >= 0.72f) remainingWhiteCount++
+                        if (l <= 0.30f) remainingDarkCount++
+                    }
+                }
+            }
+        }
+
+        if (opaqueCount == 0 || visibleTotal == 0) {
+            bitmap.recycle()
+            return null
+        }
+
+        val bgMatchRatio = bgMatchedCount.toFloat() / opaqueCount.toFloat()
+        val remainingViewportRatio = remainingCount.toFloat() / visibleTotal.toFloat()
+        val remainingNeutralRatio = if (remainingCount > 0) {
+            remainingNeutralCount.toFloat() / remainingCount.toFloat()
+        } else {
+            0f
+        }
+
+        val isRedundantBrandPlate = bgMatchRatio >= 0.30f &&
+            outerBgTouchCount >= 12 &&
+            remainingViewportRatio in 0.03f..0.65f &&
+            remainingNeutralRatio >= 0.65f
+
+        if (!isRedundantBrandPlate) {
+            bitmap.recycle()
+            return null
+        }
+
+        val boosted = boostBrandColorForDarkPlate(dominantBgColor)
+        val isDarkGlyphOnly = remainingDarkCount > remainingWhiteCount && remainingWhiteCount < remainingCount / 5
+        val targetRefR = if (isDarkGlyphOnly) 0 else 255
+        val targetRefG = if (isDarkGlyphOnly) 0 else 255
+        val targetRefB = if (isDarkGlyphOnly) 0 else 255
+        val fullDist = (abs(targetRefR - br) + abs(targetRefG - bg) + abs(targetRefB - bb)).coerceAtLeast(80)
+
+        for (i in 0 until total) {
+            val p = pixels[i]
+            val a = Color.alpha(p)
+            if (a == 0) continue
+
+            val dist = manhattanRgb(p, br, bg, bb)
+            if (dist <= 45) {
+                pixels[i] = Color.TRANSPARENT
+                continue
+            }
+
+            val chroma = pixelChroma(p)
+            val l = pixelLightness(p)
+            if (chroma > 0.16f && dist < fullDist) {
+                // Smoothly de-matte anti-aliased edge pixels blended between glyph and brand plate.
+                val coverage = ((dist - 45f) / (fullDist - 45f).coerceAtLeast(40).toFloat()).coerceIn(0f, 1f)
+                val outAlpha = (a * coverage).roundToInt().coerceIn(0, 255)
+                pixels[i] = (outAlpha shl 24) or (boosted and 0x00FFFFFF)
+            } else if (isDarkGlyphOnly) {
+                val shade = (1.0f - l * 0.25f).coerceIn(0.75f, 1.0f)
+                val rgb = scaleRgb(boosted, shade)
+                pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
+            } else {
+                val shade = (0.65f + 0.35f * l).coerceIn(0.65f, 1.0f)
+                val rgb = scaleRgb(boosted, shade)
+                pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
+            }
+        }
+
+        bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+        return BitmapDrawable(context.resources, bitmap)
     }
 
     /**
@@ -839,6 +1080,7 @@ object DarkAdaptiveIconTransformer {
                 meanLightness = 1f,
                 meanChroma = 0f,
                 dominantColor = Color.WHITE,
+                uniformRatio = 1f,
             )
         }
 
@@ -850,6 +1092,17 @@ object DarkAdaptiveIconTransformer {
         } else {
             Color.rgb((sumR / count).toInt(), (sumG / count).toInt(), (sumB / count).toInt())
         }
+
+        val dr = Color.red(dominantColor)
+        val dg = Color.green(dominantColor)
+        val db = Color.blue(dominantColor)
+        var uniformCount = 0
+        for (p in pixels) {
+            if (Color.alpha(p) >= 128 && manhattanRgb(p, dr, dg, db) <= 36) {
+                uniformCount++
+            }
+        }
+        val uniformRatio = uniformCount.toFloat() / count.toFloat()
 
         val category = when {
             meanV < 0.22f || (meanV < 0.27f && meanL < 0.23f) -> BgCategory.ALREADY_DARK
@@ -864,6 +1117,7 @@ object DarkAdaptiveIconTransformer {
             meanLightness = meanL,
             meanChroma = meanChroma,
             dominantColor = dominantColor,
+            uniformRatio = uniformRatio,
         )
     }
 
@@ -880,6 +1134,12 @@ object DarkAdaptiveIconTransformer {
         var darkChromaticCount = 0
         var neutralCount = 0
         var colorfulCount = 0
+        var sumV = 0f
+        var sumL = 0f
+        var sumChroma = 0f
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
 
         var borderTotal = 0
         var borderOpaque = 0
@@ -927,6 +1187,13 @@ object DarkAdaptiveIconTransformer {
                 val v = maxC / 255f
                 val l = (maxC + minC) / 510f
                 val chroma = (maxC - minC) / 255f
+
+                sumV += v
+                sumL += l
+                sumChroma += chroma
+                sumR += r
+                sumG += g
+                sumB += b
 
                 if (chroma <= 0.16f) {
                     neutralCount++
@@ -978,6 +1245,15 @@ object DarkAdaptiveIconTransformer {
         }
 
         val denom = opaqueCount.coerceAtLeast(1).toFloat()
+        val meanColor = if (opaqueCount > 0) {
+            Color.rgb(
+                (sumR / opaqueCount).toInt(),
+                (sumG / opaqueCount).toInt(),
+                (sumB / opaqueCount).toInt(),
+            )
+        } else {
+            Color.TRANSPARENT
+        }
         return FgStats(
             coverage = opaqueCount.toFloat() / total.toFloat(),
             borderOpaqueRatio = if (borderTotal > 0) borderOpaque.toFloat() / borderTotal.toFloat() else 0f,
@@ -986,6 +1262,10 @@ object DarkAdaptiveIconTransformer {
             darkChromaticRatio = darkChromaticCount / denom,
             neutralRatio = neutralCount / denom,
             colorfulRatio = colorfulCount / denom,
+            meanValue = sumV / denom,
+            meanLightness = sumL / denom,
+            meanChroma = sumChroma / denom,
+            meanColor = meanColor,
             borderUniformLight = borderUniformLight,
             borderMedianColor = borderAvgColor,
             borderIsDark = borderIsDark,
