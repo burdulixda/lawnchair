@@ -17,7 +17,9 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.ComponentInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageItemInfo
+import android.content.pm.PackageManager
 import android.content.res.Resources
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.UserHandle
@@ -36,6 +38,7 @@ import app.lawnchair.util.MultiSafeCloseable
 import app.lawnchair.util.isPackageInstalled
 import app.lawnchair.util.requireSystemService
 import com.android.launcher3.R
+import com.android.launcher3.Utilities
 import com.android.launcher3.dagger.ApplicationContext
 import com.android.launcher3.dagger.LauncherAppSingleton
 import com.android.launcher3.graphics.ThemeManager
@@ -159,13 +162,76 @@ class LawnchairIconProvider @Inject constructor(
         }
 
         val iconPackIcon = iconPackEntry?.let { iconPackProvider.getDrawable(it, iconDpi, user) }
-        val baseIcon = iconPackIcon ?: super.getIcon(info, appInfo, iconDpi)
+        val rawBaseIcon = iconPackIcon ?: super.getIcon(info, appInfo, iconDpi)
+        val isOverridden = componentName != null &&
+            overrideRepo.overridesMap[ComponentKey(componentName, user)] != null
+        val baseIcon = applyDarkIconIfNeeded(
+            drawable = rawBaseIcon,
+            packageName = packageName,
+            iconDpi = iconDpi,
+            isOverridden = isOverridden,
+        )
 
         if (!themedIconsEnabled || iconEntry == null) {
             return baseIcon
         }
 
         return resolveThemedIcon(packageName, componentName, iconEntry, iconDpi) ?: baseIcon
+    }
+
+    private fun isDarkIconsActive(): Boolean {
+        val lawnchairThemeManager = themeManager as? LawnchairThemeManager
+        if (lawnchairThemeManager != null) {
+            return lawnchairThemeManager.isDarkIconsActive
+        }
+        return DarkIconsMode.isActive(
+            mode = prefs.darkIconsMode.get(),
+            isDarkTheme = Utilities.isDarkTheme(context),
+        )
+    }
+
+    private fun applyDarkIconIfNeeded(
+        drawable: Drawable,
+        packageName: String,
+        iconDpi: Int,
+        isOverridden: Boolean,
+    ): Drawable {
+        if (!isDarkIconsActive() || isOverridden) {
+            return drawable
+        }
+        if (drawable is ClockDrawableWrapper) {
+            return loadDarkClockDrawable(packageName, iconDpi) ?: drawable
+        }
+        if (ExtendedBitmapDrawable.isFromIconPack(drawable) && drawable !is AdaptiveIconDrawable) {
+            return drawable
+        }
+        return DarkAdaptiveIconTransformer.transform(
+            context = context,
+            drawable = drawable,
+            iconDpi = iconDpi,
+            wrapLegacy = prefs.wrapAdaptiveIcons.get(),
+        )
+    }
+
+    private fun loadDarkClockDrawable(packageName: String, iconDpi: Int): ClockDrawableWrapper? {
+        return try {
+            val pm = context.packageManager
+            val appInfo = pm.getApplicationInfo(
+                packageName,
+                PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_META_DATA,
+            )
+            val res = pm.getResourcesForApplication(appInfo)
+            ClockDrawableWrapper.forExtras(appInfo.metaData) { resId ->
+                val raw = res.getDrawableForDensity(resId, iconDpi)
+                    ?: throw Resources.NotFoundException("Clock drawable $resId not found")
+                DarkAdaptiveIconTransformer.transformClockAdaptiveIcon(
+                    CustomAdaptiveIconDrawable.wrapNonNull(raw),
+                )
+            }
+        } catch (t: Throwable) {
+            Log.d(TAG, "Unable to load dark clock drawable for $packageName", t)
+            null
+        }
     }
 
     private fun resolveThemedIcon(
@@ -237,6 +303,7 @@ class LawnchairIconProvider @Inject constructor(
             "ti=${prefs.themedIcons.get()}," +
             "dti=${prefs.drawerThemedIcons.get()}," +
             "fm=${prefs.forceIconMonochrome.get()}," +
+            "di=${isDarkIconsActive()}," +
             "ov=$overrideState"
     }
 

@@ -1,6 +1,7 @@
 package app.lawnchair.icons
 
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
 import app.lawnchair.icons.shape.IconShape
 import app.lawnchair.icons.shape.PathShapeDelegate
@@ -9,6 +10,7 @@ import app.lawnchair.preferences.PreferenceManager
 import app.lawnchair.preferences2.PreferenceManager2
 import app.lawnchair.preferences2.firstCached
 import app.lawnchair.theme.ThemeProvider
+import app.lawnchair.ui.preferences.components.ThemeChoice
 import com.android.launcher3.LauncherPrefs
 import com.android.launcher3.concurrent.annotations.Ui
 import com.android.launcher3.dagger.ApplicationContext
@@ -54,11 +56,19 @@ constructor(
         prefs1.coloredBackgroundLightness,
         prefs1.forceIconMonochrome,
         prefs1.launcherTheme,
+        prefs1.darkIconsMode,
     )
 
     private val prefListener = PreferenceChangeListener {
         uiExecutor.execute { verifyIconState() }
     }
+
+    @Volatile
+    private var isSystemNightMode: Boolean = isNightModeActive(context)
+
+    @Volatile
+    var isDarkIconsActive: Boolean = false
+        private set
 
     override var iconState = parseIconStateV2(null)
 
@@ -98,8 +108,9 @@ constructor(
         themeProvider.addListener(colorSchemeChangeListener)
 
         val displayController = DisplayController.INSTANCE.get(context)
-        val displayInfoChangeListener = DisplayController.DisplayInfoChangeListener { _, _, flags ->
+        val displayInfoChangeListener = DisplayController.DisplayInfoChangeListener { displayContext, _, flags ->
             if (flags and DisplayController.CHANGE_NIGHT_MODE != 0) {
+                isSystemNightMode = isNightModeActive(displayContext)
                 uiExecutor.execute { verifyIconState() }
             }
         }
@@ -124,6 +135,15 @@ constructor(
     }
 
     private fun prefs1State(): String = statePrefs1.joinToString(",") { it.get().toString() }
+
+    private fun isNightModeActive(ctx: Context): Boolean = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+        Configuration.UI_MODE_NIGHT_YES
+
+    private fun resolveIsDarkTheme(): Boolean = when (prefs1.launcherTheme.get()) {
+        ThemeChoice.LIGHT -> false
+        ThemeChoice.DARK -> true
+        else -> isSystemNightMode
+    }
 
     private fun parseIconStateV2(oldState: IconState?): IconState {
         val currentAppShape: IconShape = try {
@@ -156,7 +176,12 @@ constructor(
             } else {
                 ""
             }
-        val combinedKey = "$appShapeKey:$folderShapeKey:$themedColorsKey"
+        val darkIconsActive = DarkIconsMode.isActive(
+            mode = prefs1.darkIconsMode.get(),
+            isDarkTheme = resolveIsDarkTheme(),
+        )
+        isDarkIconsActive = darkIconsActive
+        val combinedKey = "$appShapeKey:$folderShapeKey:$themedColorsKey:di=$darkIconsActive"
 
         val appShape =
             if (oldState != null && (oldState.iconShape as? PathShapeDelegate)?.iconShape == currentAppShape) {
