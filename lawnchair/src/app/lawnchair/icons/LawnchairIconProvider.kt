@@ -202,7 +202,7 @@ class LawnchairIconProvider @Inject constructor(
         if (drawable is ClockDrawableWrapper) {
             return loadDarkClockDrawable(packageName, iconDpi) ?: drawable
         }
-        if (ExtendedBitmapDrawable.isFromIconPack(drawable) && drawable !is AdaptiveIconDrawable) {
+        if ((drawable as? ExtendedBitmapDrawable)?.isFromIconPack == true) {
             return drawable
         }
         return DarkAdaptiveIconTransformer.transform(
@@ -222,7 +222,7 @@ class LawnchairIconProvider @Inject constructor(
             )
             val res = pm.getResourcesForApplication(appInfo)
             ClockDrawableWrapper.forExtras(appInfo.metaData) { resId ->
-                val raw = res.getDrawableForDensity(resId, iconDpi)
+                val raw = res.getDrawableForDensity(resId, iconDpi, null)
                     ?: throw Resources.NotFoundException("Clock drawable $resId not found")
                 DarkAdaptiveIconTransformer.transformClockAdaptiveIcon(
                     CustomAdaptiveIconDrawable.wrapNonNull(raw),
