@@ -20,6 +20,7 @@ import androidx.core.graphics.ColorUtils
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -63,6 +64,7 @@ object DarkAdaptiveIconTransformer {
         val meanChroma: Float,
         val dominantColor: Int,
         val uniformRatio: Float,
+        val lightnessRange: Float,
     )
 
     private data class FgStats(
@@ -77,6 +79,7 @@ object DarkAdaptiveIconTransformer {
         val meanLightness: Float,
         val meanChroma: Float,
         val meanColor: Int,
+        val centroidOffset: Float,
         val borderUniformLight: Boolean,
         val borderMedianColor: Int,
         val borderIsDark: Boolean,
@@ -325,6 +328,7 @@ object DarkAdaptiveIconTransformer {
             meanChroma = 0f,
             dominantColor = Color.WHITE,
             uniformRatio = 1f,
+            lightnessRange = 0f,
         )
 
         return when (effectiveBgStats.category) {
@@ -357,7 +361,23 @@ object DarkAdaptiveIconTransformer {
 
             BgCategory.BRAND_COLOR -> {
                 val isNeutralGlyph = fgStats.neutralRatio >= 0.78f && fgStats.colorfulRatio < 0.15f
-                if (isNeutralGlyph && bg != null) {
+                val hasStructuredBgWithOffsetAccent = isNeutralGlyph &&
+                    bg != null &&
+                    fgStats.coverage < 0.28f &&
+                    fgStats.centroidOffset >= 0.14f &&
+                    effectiveBgStats.uniformRatio < 0.72f &&
+                    effectiveBgStats.lightnessRange >= 0.16f
+                if (hasStructuredBgWithOffsetAccent && bg != null) {
+                    // Icons that draw multi-tone structural art (e.g. a two-tone folder) on the
+                    // background layer with a small off-center emblem in the foreground: darken
+                    // the background layer directly so the silhouette detail is preserved.
+                    val darkenedBg = createDarkenedStructuredBackground(
+                        context = context,
+                        bg = bg,
+                        renderSize = renderSize,
+                    )
+                    CustomAdaptiveIconDrawable(darkenedBg, fg, mono)
+                } else if (isNeutralGlyph && bg != null) {
                     val projectedFg = projectBackgroundOntoNeutralGlyph(
                         context = context,
                         bg = bg,
@@ -899,7 +919,8 @@ object DarkAdaptiveIconTransformer {
     ) {
         val total = size * size
         val vpArea = (maxBound - minBound + 1).coerceAtLeast(1).let { it * it }
-        val maxCounterPixels = (vpArea * 0.025f).roundToInt().coerceAtLeast(16)
+        val maxDarkCounterPixels = (vpArea * 0.025f).roundToInt().coerceAtLeast(16)
+        val maxColorCounterPixels = (vpArea * 0.006f).roundToInt().coerceAtLeast(8)
         val lr = Color.red(lightColor)
         val lg = Color.green(lightColor)
         val lb = Color.blue(lightColor)
@@ -956,12 +977,11 @@ object DarkAdaptiveIconTransformer {
                     if (cy + 1 < size) inspectNeighbor(cx, cy + 1)
                 }
 
-                if (
-                    !touchesTransparent &&
-                    tail <= maxCounterPixels &&
+                val isDarkLetterCounter = tail <= maxDarkCounterPixels &&
                     borderSamples >= 6 &&
                     darkBorderSamples.toFloat() / borderSamples.toFloat() >= 0.72f
-                ) {
+                val isTinyTrappedHole = tail <= maxColorCounterPixels && borderSamples >= 6
+                if (!touchesTransparent && (isDarkLetterCounter || isTinyTrappedHole)) {
                     for (k in 0 until tail) {
                         pixels[queue[k]] = Color.TRANSPARENT
                     }
@@ -1158,8 +1178,9 @@ object DarkAdaptiveIconTransformer {
                         val shade = (0.62f + 0.38f * fgL).coerceIn(0.62f, 1.0f)
                         scaleRgb(brandColor, shade)
                     } else {
-                        // Dark interior accents (e.g. eyes/cutouts) stay dark for contrast.
-                        0xFF1A1A1D.toInt()
+                        // Subtle dark-tinted brand shade keeps attached dark badge shapes
+                        // (e.g. shields/hearts overlapping a white glyph) legible on charcoal.
+                        scaleRgb(brandColor, 0.46f)
                     }
                 }
             }
@@ -1201,9 +1222,9 @@ object DarkAdaptiveIconTransformer {
             return modified
         }
 
-        // BFS from dark-neutral pixels adjacent to transparency so interior black details
-        // surrounded by white/bright fills (like eyes or Notion's interior N) remain intact.
-        val isDarkNeutral = BooleanArray(total)
+        // BFS from solid opaque dark-neutral pixels adjacent to transparency so interior black
+        // details (like eyes) AND soft semi-transparent drop shadows remain untouched.
+        val isSolidDarkNeutral = BooleanArray(total)
         val exposed = BooleanArray(total)
         val queue = IntArray(total)
         var head = 0
@@ -1212,8 +1233,8 @@ object DarkAdaptiveIconTransformer {
         for (i in 0 until total) {
             val p = pixels[i]
             val a = Color.alpha(p)
-            if (a >= 16 && pixelChroma(p) <= 0.17f && pixelLightness(p) <= 0.34f) {
-                isDarkNeutral[i] = true
+            if (a >= 200 && pixelChroma(p) <= 0.17f && pixelLightness(p) <= 0.34f) {
+                isSolidDarkNeutral[i] = true
             }
         }
 
@@ -1221,12 +1242,12 @@ object DarkAdaptiveIconTransformer {
             val row = y * size
             for (x in 0 until size) {
                 val idx = row + x
-                if (!isDarkNeutral[idx]) continue
+                if (!isSolidDarkNeutral[idx]) continue
                 val touchesTransparent = x == 0 || x == size - 1 || y == 0 || y == size - 1 ||
-                    Color.alpha(pixels[idx - 1]) < 96 ||
-                    Color.alpha(pixels[idx + 1]) < 96 ||
-                    Color.alpha(pixels[idx - size]) < 96 ||
-                    Color.alpha(pixels[idx + size]) < 96
+                    Color.alpha(pixels[idx - 1]) < 160 ||
+                    Color.alpha(pixels[idx + 1]) < 160 ||
+                    Color.alpha(pixels[idx - size]) < 160 ||
+                    Color.alpha(pixels[idx + size]) < 160
                 if (touchesTransparent) {
                     exposed[idx] = true
                     queue[tail++] = idx
@@ -1238,27 +1259,49 @@ object DarkAdaptiveIconTransformer {
             val idx = queue[head++]
             val x = idx % size
             val y = idx / size
-            if (x > 0 && isDarkNeutral[idx - 1] && !exposed[idx - 1]) {
+            if (x > 0 && isSolidDarkNeutral[idx - 1] && !exposed[idx - 1]) {
                 exposed[idx - 1] = true
                 queue[tail++] = idx - 1
             }
-            if (x + 1 < size && isDarkNeutral[idx + 1] && !exposed[idx + 1]) {
+            if (x + 1 < size && isSolidDarkNeutral[idx + 1] && !exposed[idx + 1]) {
                 exposed[idx + 1] = true
                 queue[tail++] = idx + 1
             }
-            if (y > 0 && isDarkNeutral[idx - size] && !exposed[idx - size]) {
+            if (y > 0 && isSolidDarkNeutral[idx - size] && !exposed[idx - size]) {
                 exposed[idx - size] = true
                 queue[tail++] = idx - size
             }
-            if (y + 1 < size && isDarkNeutral[idx + size] && !exposed[idx + size]) {
+            if (y + 1 < size && isSolidDarkNeutral[idx + size] && !exposed[idx + size]) {
                 exposed[idx + size] = true
                 queue[tail++] = idx + size
             }
         }
 
         if (tail > 0) {
+            // Also include 1px semi-transparent anti-aliasing fringe directly bordering exposed
+            // solid dark-neutral shapes (never broad drop-shadow clouds).
+            val aaFringe = BooleanArray(total)
+            for (y in 0 until size) {
+                val row = y * size
+                for (x in 0 until size) {
+                    val idx = row + x
+                    if (exposed[idx]) continue
+                    val p = pixels[idx]
+                    val a = Color.alpha(p)
+                    if (a in 20..199 && pixelChroma(p) <= 0.17f && pixelLightness(p) <= 0.34f) {
+                        val touchesSolidExposed = (x > 0 && exposed[idx - 1]) ||
+                            (x + 1 < size && exposed[idx + 1]) ||
+                            (y > 0 && exposed[idx - size]) ||
+                            (y + 1 < size && exposed[idx + size])
+                        if (touchesSolidExposed) {
+                            aaFringe[idx] = true
+                        }
+                    }
+                }
+            }
+
             for (i in 0 until total) {
-                if (!exposed[i]) continue
+                if (!exposed[i] && !aaFringe[i]) continue
                 val p = pixels[i]
                 val a = Color.alpha(p)
                 val l = pixelLightness(p)
@@ -1268,8 +1311,8 @@ object DarkAdaptiveIconTransformer {
             }
         }
 
-        // Also gently lift any ultra-dark chromatic pixels (e.g. dark navy text) sitting directly
-        // against transparency so they remain readable on charcoal.
+        // Also gently lift solid opaque ultra-dark chromatic shapes (e.g. dark navy text) so they
+        // remain readable on charcoal, without brightening semi-transparent shadows.
         for (y in 1 until size - 1) {
             val row = y * size
             for (x in 1 until size - 1) {
@@ -1277,7 +1320,7 @@ object DarkAdaptiveIconTransformer {
                 if (exposed[idx]) continue
                 val p = pixels[idx]
                 val a = Color.alpha(p)
-                if (a >= 32 && pixelChroma(p) > 0.17f && pixelValue(p) < 0.34f && pixelLightness(p) < 0.24f) {
+                if (a >= 200 && pixelChroma(p) > 0.17f && pixelValue(p) < 0.34f && pixelLightness(p) < 0.24f) {
                     val lifted = boostBrandColorForDarkPlate(p, hsl)
                     pixels[idx] = (a shl 24) or (lifted and 0x00FFFFFF)
                     modified = true
@@ -1286,6 +1329,34 @@ object DarkAdaptiveIconTransformer {
         }
 
         return modified
+    }
+
+    private fun createDarkenedStructuredBackground(
+        context: Context,
+        bg: Drawable,
+        renderSize: Int,
+    ): Drawable {
+        val bitmap = renderDrawableToSquare(bg, renderSize)
+        val total = renderSize * renderSize
+        val pixels = IntArray(total)
+        bitmap.getPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+
+        val hsl = FloatArray(3)
+        for (i in 0 until total) {
+            val p = pixels[i]
+            val a = Color.alpha(p)
+            if (a == 0) continue
+            ColorUtils.colorToHSL(p, hsl)
+            // Compress lightness into a rich dark-mode range while preserving relative tone steps
+            // (e.g. two-tone folder flap vs body) and keeping recognizable brand hue.
+            hsl[1] = min(hsl[1] * 0.65f, 0.55f)
+            hsl[2] = (0.10f + hsl[2] * 0.26f).coerceIn(0.10f, 0.32f)
+            val darkened = ColorUtils.HSLToColor(hsl)
+            pixels[i] = (a shl 24) or (darkened and 0x00FFFFFF)
+        }
+
+        bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+        return BitmapDrawable(context.resources, bitmap)
     }
 
     private fun createTintedDarkPlate(brandColor: Int): DarkIconPlateDrawable {
@@ -1354,11 +1425,15 @@ object DarkAdaptiveIconTransformer {
         var count = 0
         var sumV = 0f
         var sumL = 0f
+        var minL = 1f
+        var maxL = 0f
         var sumChroma = 0f
 
         var sumR = 0L
         var sumG = 0L
         var sumB = 0L
+        var sumX = 0.0
+        var sumY = 0.0
 
         var chromCount = 0
         var chromR = 0L
@@ -1374,9 +1449,12 @@ object DarkAdaptiveIconTransformer {
             val minC = min(r, min(g, b))
             val chroma = (maxC - minC) / 255f
 
+            val l = (maxC + minC) / 510f
             count++
             sumV += maxC / 255f
-            sumL += (maxC + minC) / 510f
+            sumL += l
+            if (l < minL) minL = l
+            if (l > maxL) maxL = l
             sumChroma += chroma
             sumR += r
             sumG += g
@@ -1398,6 +1476,7 @@ object DarkAdaptiveIconTransformer {
                 meanChroma = 0f,
                 dominantColor = Color.WHITE,
                 uniformRatio = 1f,
+                lightnessRange = 0f,
             )
         }
 
@@ -1435,6 +1514,7 @@ object DarkAdaptiveIconTransformer {
             meanChroma = meanChroma,
             dominantColor = dominantColor,
             uniformRatio = uniformRatio,
+            lightnessRange = (maxL - minL).coerceAtLeast(0f),
         )
     }
 
@@ -1457,6 +1537,8 @@ object DarkAdaptiveIconTransformer {
         var sumR = 0L
         var sumG = 0L
         var sumB = 0L
+        var sumX = 0.0
+        var sumY = 0.0
 
         var borderTotal = 0
         var borderOpaque = 0
@@ -1495,6 +1577,8 @@ object DarkAdaptiveIconTransformer {
 
                 if (a < 48) continue
                 opaqueCount++
+                sumX += x
+                sumY += y
 
                 val r = Color.red(p)
                 val g = Color.green(p)
@@ -1571,6 +1655,13 @@ object DarkAdaptiveIconTransformer {
         } else {
             Color.TRANSPARENT
         }
+        val centroidOffset = if (opaqueCount > 0 && w > 0 && h > 0) {
+            val cx = (sumX / opaqueCount) / w.toDouble()
+            val cy = (sumY / opaqueCount) / h.toDouble()
+            hypot(cx - 0.5, cy - 0.5).toFloat()
+        } else {
+            0f
+        }
         return FgStats(
             coverage = opaqueCount.toFloat() / total.toFloat(),
             borderOpaqueRatio = if (borderTotal > 0) borderOpaque.toFloat() / borderTotal.toFloat() else 0f,
@@ -1583,6 +1674,7 @@ object DarkAdaptiveIconTransformer {
             meanLightness = sumL / denom,
             meanChroma = sumChroma / denom,
             meanColor = meanColor,
+            centroidOffset = centroidOffset,
             borderUniformLight = borderUniformLight,
             borderMedianColor = borderAvgColor,
             borderIsDark = borderIsDark,
