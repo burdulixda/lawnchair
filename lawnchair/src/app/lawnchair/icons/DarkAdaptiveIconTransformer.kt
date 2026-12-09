@@ -748,7 +748,7 @@ object DarkAdaptiveIconTransformer {
             val l = pixelLightness(p)
             if (chroma > 0.16f && dist < fullDist) {
                 // Smoothly de-matte anti-aliased edge pixels blended between glyph and brand plate.
-                val coverage = ((dist - 45f) / (fullDist - 45f).coerceAtLeast(40).toFloat()).coerceIn(0f, 1f)
+                val coverage = ((dist - 45f) / (fullDist - 45f).coerceAtLeast(40f)).coerceIn(0f, 1f)
                 val outAlpha = (a * coverage).roundToInt().coerceIn(0, 255)
                 pixels[i] = (outAlpha shl 24) or (boosted and 0x00FFFFFF)
             } else if (isDarkGlyphOnly) {
