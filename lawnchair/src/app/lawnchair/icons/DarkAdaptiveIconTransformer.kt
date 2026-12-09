@@ -34,7 +34,6 @@ import app.lawnchair.icons.DarkIconPixelUtils.pixelValue
 import app.lawnchair.icons.DarkIconPixelUtils.renderAdaptiveVisibleViewport
 import app.lawnchair.icons.DarkIconPixelUtils.renderDrawableFittedInSquare
 import app.lawnchair.icons.DarkIconPixelUtils.renderDrawableToSquare
-import app.lawnchair.icons.DarkIconPixelUtils.scaleRgb
 import app.lawnchair.icons.DarkIconPixelUtils.shadeNeutralGlyphPixel
 import app.lawnchair.icons.DarkIconPixelUtils.withOwnedBitmap
 import kotlin.math.abs
@@ -418,9 +417,11 @@ object DarkAdaptiveIconTransformer {
         val innerSize = (renderSize * LEGACY_VISIBLE_RATIO).roundToInt().coerceAtLeast(64)
 
         if (stats.coverage >= 0.80f && stats.borderIsDark) {
-            return CustomAdaptiveIconDrawable(
+            return DarkAdaptiveIconDrawable(
                 DarkIconPlateDrawable(),
                 createCenteredInsetDrawable(drawable, LEGACY_VISIBLE_RATIO),
+                null,
+                drawable,
             )
         }
 
@@ -435,7 +436,7 @@ object DarkAdaptiveIconTransformer {
             )
             if (extracted != null) {
                 val fgDrawable = createCenteredInsetDrawable(extracted, LEGACY_VISIBLE_RATIO)
-                return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), fgDrawable)
+                return DarkAdaptiveIconDrawable(DarkIconPlateDrawable(), fgDrawable, null, drawable)
             }
         }
 
@@ -458,7 +459,7 @@ object DarkAdaptiveIconTransformer {
             createCenteredInsetDrawable(drawable, LEGACY_VISIBLE_RATIO)
         }
 
-        return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), fgDrawable)
+        return DarkAdaptiveIconDrawable(DarkIconPlateDrawable(), fgDrawable, null, drawable)
     }
 
     private fun createCenteredInsetDrawable(drawable: Drawable, scale: Float): Drawable {

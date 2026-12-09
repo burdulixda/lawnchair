@@ -227,22 +227,33 @@ private class UnwrappingIconThemeController(
         info: BitmapInfo,
         factory: BaseIconFactory,
         sourceHint: SourceHint?,
-    ): ThemedBitmap? = delegate.createThemedBitmap(
-        icon = (icon as? DarkAdaptiveIconDrawable)?.originalIcon ?: icon,
-        info = info,
-        factory = factory,
-        sourceHint = sourceHint,
-    )
+    ): ThemedBitmap? {
+        val sourceIcon = if (icon is DarkAdaptiveIconDrawable) {
+            icon.originalIcon as? AdaptiveIconDrawable ?: factory.wrapToAdaptiveIcon(icon.originalIcon)
+        } else {
+            icon
+        }
+        return delegate.createThemedBitmap(
+            icon = sourceIcon,
+            info = info,
+            factory = factory,
+            sourceHint = sourceHint,
+        )
+    }
 
     override fun createThemedAdaptiveIcon(
         context: Context,
         originalIcon: AdaptiveIconDrawable,
         info: BitmapInfo?,
-    ): AdaptiveIconDrawable? = delegate.createThemedAdaptiveIcon(
-        context = context,
-        originalIcon = (originalIcon as? DarkAdaptiveIconDrawable)?.originalIcon ?: originalIcon,
-        info = info,
-    )
+    ): AdaptiveIconDrawable? {
+        val sourceIcon = (originalIcon as? DarkAdaptiveIconDrawable)?.originalIcon as? AdaptiveIconDrawable
+            ?: originalIcon
+        return delegate.createThemedAdaptiveIcon(
+            context = context,
+            originalIcon = sourceIcon,
+            info = info,
+        )
+    }
 }
 
 // Reuse controllers to allow the equality check in verifyIconState.
