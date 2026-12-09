@@ -18,9 +18,12 @@ import android.os.Build
 import android.util.Log
 import androidx.core.graphics.ColorUtils
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Transforms Android adaptive (and optionally legacy) icons into iOS-style dark-mode icons
@@ -297,16 +300,14 @@ object DarkAdaptiveIconTransformer {
         // Full-bleed opaque foreground (app baked both background and logo into foreground layer).
         if (fgStats.coverage >= 0.90f && fgStats.borderOpaqueRatio >= 0.85f) {
             if (fgStats.borderIsDark) return adaptive
-            if (fgStats.borderUniformLight) {
-                val extracted = extractAndDarkenWhiteBoxForeground(
-                    context = context,
-                    fg = fg,
-                    borderColor = fgStats.borderMedianColor,
-                    renderSize = renderSize,
-                )
-                if (extracted != null) {
-                    return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), extracted, mono)
-                }
+            val extracted = extractBakedInPlate(
+                context = context,
+                drawable = fg,
+                renderSize = renderSize,
+                inset = renderSize / 6,
+            )
+            if (extracted != null) {
+                return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), extracted, mono)
             }
             return adaptive
         }
@@ -325,6 +326,19 @@ object DarkAdaptiveIconTransformer {
 
             BgCategory.NEUTRAL_LIGHT, BgCategory.NEUTRAL_GRAY -> {
                 val darkPlate = DarkIconPlateDrawable()
+                // Also catch adaptive icons with a neutral/white background whose foreground
+                // bakes in a large colored (or white) square plate around the logo.
+                if (fgStats.coverage >= 0.58f) {
+                    val extracted = extractBakedInPlate(
+                        context = context,
+                        drawable = fg,
+                        renderSize = renderSize,
+                        inset = renderSize / 6,
+                    )
+                    if (extracted != null) {
+                        return CustomAdaptiveIconDrawable(darkPlate, extracted, mono)
+                    }
+                }
                 val adjustedFg = adjustForegroundForDarkPlate(
                     context = context,
                     fg = fg,
@@ -347,19 +361,17 @@ object DarkAdaptiveIconTransformer {
                     )
                     CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), projectedFg, mono)
                 } else {
-                    // Handle apps (like BOG) that bake a solid plate matching the exact uniform
-                    // brand background color into their foreground layer alongside a white/neutral logo.
-                    if (effectiveBgStats.uniformRatio >= 0.85f && bg != null) {
-                        val strippedAndProjected = extractBgMatchedPlateAndProject(
+                    if (fgStats.coverage >= 0.58f) {
+                        val extracted = extractBakedInPlate(
                             context = context,
-                            fg = fg,
-                            dominantBgColor = effectiveBgStats.dominantColor,
+                            drawable = fg,
                             renderSize = renderSize,
+                            inset = renderSize / 6,
                         )
-                        if (strippedAndProjected != null) {
+                        if (extracted != null) {
                             return CustomAdaptiveIconDrawable(
                                 DarkIconPlateDrawable(),
-                                strippedAndProjected,
+                                extracted,
                                 mono,
                             )
                         }
@@ -407,27 +419,22 @@ object DarkAdaptiveIconTransformer {
             )
         }
 
-        // Legacy icon with baked-in white square: strip the white box cleanly.
-        if (stats.coverage >= 0.88f && stats.borderOpaqueRatio >= 0.85f && stats.borderUniformLight) {
-            val bitmap = renderDrawableToSquare(drawable, innerSize)
-            val pixels = IntArray(innerSize * innerSize)
-            bitmap.getPixels(pixels, 0, innerSize, 0, 0, innerSize, innerSize)
-            val stripped = stripUniformLightBorder(pixels, innerSize, stats.borderMedianColor, inset = 0)
-            if (stripped) {
-                lightenExposedDarkPixels(pixels, innerSize, forceAllDarkNeutral = false)
-                bitmap.setPixels(pixels, 0, innerSize, 0, 0, innerSize, innerSize)
-                val fgDrawable = createCenteredInsetDrawable(
-                    BitmapDrawable(context.resources, bitmap),
-                    LEGACY_VISIBLE_RATIO,
-                )
+        // Legacy icon with baked-in white or solid/gradient colored square plate.
+        if (stats.coverage >= 0.58f) {
+            val extracted = extractBakedInPlate(
+                context = context,
+                drawable = drawable,
+                renderSize = innerSize,
+                inset = 0,
+            )
+            if (extracted != null) {
+                val fgDrawable = createCenteredInsetDrawable(extracted, LEGACY_VISIBLE_RATIO)
                 return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), fgDrawable)
-            } else {
-                bitmap.recycle()
             }
         }
 
         // Transparent-surround legacy icon: lighten dark-neutral shapes if needed and place on dark plate.
-        val needsForegroundAdjustment = stats.darkNeutralRatio >= 0.08f
+        val needsForegroundAdjustment = stats.darkNeutralRatio >= 0.02f || stats.darkChromaticRatio >= 0.03f
         val fgDrawable = if (needsForegroundAdjustment) {
             val bitmap = renderDrawableToSquare(drawable, innerSize)
             val pixels = IntArray(innerSize * innerSize)
@@ -481,7 +488,7 @@ object DarkAdaptiveIconTransformer {
     ): Drawable {
         val forceAllDark = fgStats.darkNeutralRatio >= 0.70f && fgStats.colorfulRatio < 0.12f
         val hasPotentialDarkShapes =
-            forceAllDark || fgStats.darkNeutralRatio >= 0.05f || fgStats.darkChromaticRatio >= 0.08f
+            forceAllDark || fgStats.darkNeutralRatio >= 0.015f || fgStats.darkChromaticRatio >= 0.025f
         if (!hasPotentialDarkShapes) {
             // Fast path: bright brand colors (Google, Gmail, Maps, YouTube, Chrome) keep vector crispness.
             return fg
@@ -505,26 +512,440 @@ object DarkAdaptiveIconTransformer {
         return BitmapDrawable(context.resources, bitmap)
     }
 
-    private fun extractAndDarkenWhiteBoxForeground(
+    /**
+     * Detects and strips a baked-in uniform or single-hue-gradient plate inside a foreground or
+     * legacy icon (whether full-bleed or an inset >=58% viewport square), returning a clean
+     * foreground ready to sit on [DarkIconPlateDrawable], or null if the icon is not a baked-in plate.
+     */
+    private fun extractBakedInPlate(
         context: Context,
-        fg: Drawable,
-        borderColor: Int,
+        drawable: Drawable,
         renderSize: Int,
+        inset: Int,
     ): Drawable? {
-        val bitmap = renderDrawableToSquare(fg, renderSize)
-        val pixels = IntArray(renderSize * renderSize)
+        val bitmap = renderDrawableToSquare(drawable, renderSize)
+        val total = renderSize * renderSize
+        val pixels = IntArray(total)
         bitmap.getPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
 
-        val inset = renderSize / 6
-        val stripped = stripUniformLightBorder(pixels, renderSize, borderColor, inset)
-        if (!stripped) {
+        val minBound = inset.coerceIn(0, renderSize - 1)
+        val maxBound = (renderSize - 1 - inset).coerceIn(minBound, renderSize - 1)
+        val vpSize = (maxBound - minBound + 1).coerceAtLeast(1)
+        val visibleTotal = vpSize * vpSize
+
+        var opaqueCount = 0
+        var minX = maxBound
+        var maxX = minBound
+        var minY = maxBound
+        var maxY = minBound
+
+        var perimCount = 0
+        var perimLightCount = 0
+        var perimLightR = 0L
+        var perimLightG = 0L
+        var perimLightB = 0L
+
+        var perimChromCount = 0
+        var perimChromR = 0L
+        var perimChromG = 0L
+        var perimChromB = 0L
+        var perimChromSin = 0.0
+        var perimChromCos = 0.0
+        var perimChromL = 0f
+
+        val isPerim = BooleanArray(total)
+        val hsl = FloatArray(3)
+
+        for (y in minBound..maxBound) {
+            val row = y * renderSize
+            val onEdgeY = y <= minBound + 1 || y >= maxBound - 1
+            for (x in minBound..maxBound) {
+                val idx = row + x
+                val p = pixels[idx]
+                val a = Color.alpha(p)
+                if (a < 48) continue
+
+                opaqueCount++
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+
+                if (a < 200) continue
+                val onOuterEdge = onEdgeY || x <= minBound + 1 || x >= maxBound - 1 ||
+                    Color.alpha(pixels[idx - 1]) < 32 ||
+                    Color.alpha(pixels[idx + 1]) < 32 ||
+                    Color.alpha(pixels[idx - renderSize]) < 32 ||
+                    Color.alpha(pixels[idx + renderSize]) < 32
+                if (!onOuterEdge) continue
+
+                isPerim[idx] = true
+                perimCount++
+
+                val l = pixelLightness(p)
+                val v = pixelValue(p)
+                val chroma = pixelChroma(p)
+                if (l >= 0.80f && chroma <= 0.14f) {
+                    perimLightCount++
+                    perimLightR += Color.red(p)
+                    perimLightG += Color.green(p)
+                    perimLightB += Color.blue(p)
+                } else if (chroma >= 0.16f && v >= 0.28f) {
+                    perimChromCount++
+                    perimChromR += Color.red(p)
+                    perimChromG += Color.green(p)
+                    perimChromB += Color.blue(p)
+                    perimChromL += l
+                    ColorUtils.colorToHSL(p, hsl)
+                    val rad = Math.toRadians(hsl[0].toDouble())
+                    perimChromSin += sin(rad)
+                    perimChromCos += cos(rad)
+                }
+            }
+        }
+
+        val coverage = opaqueCount.toFloat() / visibleTotal.toFloat()
+        val bboxW = if (opaqueCount > 0) (maxX - minX + 1) else 0
+        val bboxH = if (opaqueCount > 0) (maxY - minY + 1) else 0
+        val isPlateGeometry = coverage >= 0.58f &&
+            bboxW >= (vpSize * 0.72f) &&
+            bboxH >= (vpSize * 0.72f) &&
+            perimCount >= 24
+
+        if (!isPlateGeometry) {
             bitmap.recycle()
             return null
         }
 
-        lightenExposedDarkPixels(pixels, renderSize, forceAllDarkNeutral = false)
-        bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
-        return BitmapDrawable(context.resources, bitmap)
+        // Case A: Majority light neutral perimeter (handles baked-in white boxes even when wide
+        // wordmarks touch left/right edges).
+        val lightPerimRatio = perimLightCount.toFloat() / perimCount.toFloat()
+        if (lightPerimRatio >= 0.65f && perimLightCount > 0) {
+            val lightColor = Color.rgb(
+                (perimLightR / perimLightCount).toInt(),
+                (perimLightG / perimLightCount).toInt(),
+                (perimLightB / perimLightCount).toInt(),
+            )
+            val stripped = stripUniformLightBorder(pixels, renderSize, lightColor, inset)
+            if (stripped) {
+                clearTinyDarkSurroundedLightCounters(pixels, renderSize, lightColor, minBound, maxBound)
+                lightenExposedDarkPixels(pixels, renderSize, forceAllDarkNeutral = false)
+                bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+                return BitmapDrawable(context.resources, bitmap)
+            }
+            bitmap.recycle()
+            return null
+        }
+
+        // Case B: Single-hue solid or smooth-gradient chromatic brand plate perimeter.
+        val chromPerimRatio = perimChromCount.toFloat() / perimCount.toFloat()
+        if (chromPerimRatio < 0.70f || perimChromCount == 0) {
+            bitmap.recycle()
+            return null
+        }
+
+        val plateAvgColor = Color.rgb(
+            (perimChromR / perimChromCount).toInt(),
+            (perimChromG / perimChromCount).toInt(),
+            (perimChromB / perimChromCount).toInt(),
+        )
+        val plateMeanL = perimChromL / perimChromCount
+        val meanHueDeg = ((Math.toDegrees(atan2(perimChromSin, perimChromCos)) + 360.0) % 360.0).toFloat()
+        val pr = Color.red(plateAvgColor)
+        val pg = Color.green(plateAvgColor)
+        val pb = Color.blue(plateAvgColor)
+
+        var coherentPerim = 0
+        var uniformPerim = 0
+        for (i in 0 until total) {
+            if (!isPerim[i]) continue
+            val p = pixels[i]
+            if (pixelChroma(p) >= 0.14f) {
+                ColorUtils.colorToHSL(p, hsl)
+                if (hueAngleDistance(hsl[0], meanHueDeg) <= 28f) {
+                    coherentPerim++
+                }
+            }
+            if (manhattanRgb(p, pr, pg, pb) <= 45) {
+                uniformPerim++
+            }
+        }
+        val coherentRatio = coherentPerim.toFloat() / perimCount.toFloat()
+        val uniformPerimRatio = uniformPerim.toFloat() / perimCount.toFloat()
+        if (coherentRatio < 0.70f) {
+            bitmap.recycle()
+            return null
+        }
+
+        // BFS from exterior / transparent-adjacent perimeter pixels across connected plate pixels.
+        val visited = BooleanArray(total)
+        val removed = BooleanArray(total)
+        val queue = IntArray(total)
+        var head = 0
+        var tail = 0
+
+        fun matchesPlate(p: Int): Boolean {
+            val a = Color.alpha(p)
+            if (a < 32) return true
+            if (manhattanRgb(p, pr, pg, pb) <= 45) return true
+            val chroma = pixelChroma(p)
+            val l = pixelLightness(p)
+            if (chroma < 0.14f) return false
+            ColorUtils.colorToHSL(p, hsl)
+            return hueAngleDistance(hsl[0], meanHueDeg) <= 26f && abs(l - plateMeanL) <= 0.24f
+        }
+
+        fun tryEnqueue(idx: Int) {
+            if (visited[idx]) return
+            if (matchesPlate(pixels[idx])) {
+                visited[idx] = true
+                queue[tail++] = idx
+            }
+        }
+
+        for (i in 0 until renderSize) {
+            tryEnqueue(i)
+            tryEnqueue((renderSize - 1) * renderSize + i)
+            tryEnqueue(i * renderSize)
+            tryEnqueue(i * renderSize + (renderSize - 1))
+        }
+        for (i in minBound..maxBound) {
+            tryEnqueue(minBound * renderSize + i)
+            tryEnqueue(maxBound * renderSize + i)
+            tryEnqueue(i * renderSize + minBound)
+            tryEnqueue(i * renderSize + maxBound)
+        }
+        for (i in 0 until total) {
+            if (isPerim[i]) tryEnqueue(i)
+        }
+
+        while (head < tail) {
+            val idx = queue[head++]
+            removed[idx] = true
+            val x = idx % renderSize
+            val y = idx / renderSize
+            if (x > 0) tryEnqueue(idx - 1)
+            if (x + 1 < renderSize) tryEnqueue(idx + 1)
+            if (y > 0) tryEnqueue(idx - renderSize)
+            if (y + 1 < renderSize) tryEnqueue(idx + renderSize)
+        }
+
+        // Inspect remaining interior pixels inside the visible viewport.
+        var remainingCount = 0
+        var remainingNeutralCount = 0
+        var remainingWhiteCount = 0
+        var remainingDarkCount = 0
+        var interiorPlateCutoutCount = 0
+
+        for (y in minBound..maxBound) {
+            val row = y * renderSize
+            for (x in minBound..maxBound) {
+                val idx = row + x
+                if (removed[idx]) continue
+                val p = pixels[idx]
+                if (Color.alpha(p) < 48) continue
+                if (matchesPlate(p)) {
+                    interiorPlateCutoutCount++
+                    continue
+                }
+                remainingCount++
+                val chroma = pixelChroma(p)
+                val l = pixelLightness(p)
+                if (chroma <= 0.22f) {
+                    remainingNeutralCount++
+                    if (l >= 0.72f) remainingWhiteCount++
+                    if (l <= 0.30f) remainingDarkCount++
+                }
+            }
+        }
+
+        val remainingViewportRatio = remainingCount.toFloat() / visibleTotal.toFloat()
+        if (remainingCount == 0 || remainingViewportRatio < 0.025f || remainingViewportRatio > 0.68f) {
+            bitmap.recycle()
+            return null
+        }
+
+        val remainingNeutralRatio = remainingNeutralCount.toFloat() / remainingCount.toFloat()
+
+        // Subcase B1: Neutral interior glyph (white, black, or white+black pill/text) on brand plate.
+        if (remainingNeutralRatio >= 0.65f) {
+            val boosted = boostBrandColorForDarkPlate(plateAvgColor, hsl)
+            val isDarkGlyphOnly =
+                remainingDarkCount > remainingWhiteCount && remainingWhiteCount < remainingCount / 5
+            val isMixedLightAndDark =
+                remainingWhiteCount >= remainingCount / 6 && remainingDarkCount >= remainingCount / 14
+            val refR = if (isDarkGlyphOnly) 0 else 255
+            val refG = if (isDarkGlyphOnly) 0 else 255
+            val refB = if (isDarkGlyphOnly) 0 else 255
+            val fullDist = (abs(refR - pr) + abs(refG - pg) + abs(refB - pb)).coerceAtLeast(80)
+
+            for (i in 0 until total) {
+                if (removed[i]) {
+                    pixels[i] = Color.TRANSPARENT
+                    continue
+                }
+                val p = pixels[i]
+                val a = Color.alpha(p)
+                if (a == 0) continue
+
+                if (matchesPlate(p)) {
+                    // Punch out interior brand-colored cutouts (e.g. lion eyes, letter holes).
+                    pixels[i] = Color.TRANSPARENT
+                    continue
+                }
+
+                val dist = manhattanRgb(p, pr, pg, pb)
+                val chroma = pixelChroma(p)
+                val l = pixelLightness(p)
+                if (chroma > 0.16f && dist < fullDist) {
+                    // Smoothly de-matte anti-aliased transition pixels between glyph and brand plate.
+                    val coverageFactor = ((dist - 45f) / (fullDist - 45f).coerceAtLeast(40f)).coerceIn(0f, 1f)
+                    val outAlpha = (a * coverageFactor).roundToInt().coerceIn(0, 255)
+                    pixels[i] = (outAlpha shl 24) or (boosted and 0x00FFFFFF)
+                } else if (isDarkGlyphOnly) {
+                    val shade = (1.0f - l * 0.25f).coerceIn(0.75f, 1.0f)
+                    val rgb = scaleRgb(boosted, shade)
+                    pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
+                } else if (isMixedLightAndDark) {
+                    if (l >= 0.50f) {
+                        val shade = (0.78f + 0.22f * l).coerceIn(0.78f, 1.0f)
+                        val rgb = scaleRgb(boosted, shade)
+                        pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
+                    } else {
+                        pixels[i] = (a shl 24) or 0x00141416
+                    }
+                } else {
+                    val shade = (0.65f + 0.35f * l).coerceIn(0.65f, 1.0f)
+                    val rgb = scaleRgb(boosted, shade)
+                    pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
+                }
+            }
+
+            bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+            return BitmapDrawable(context.resources, bitmap)
+        }
+
+        // Subcase B2: Colorful illustration sitting on a flat uniform pastel/light colored plate.
+        if (uniformPerimRatio >= 0.78f && plateMeanL >= 0.60f) {
+            for (i in 0 until total) {
+                if (removed[i]) {
+                    pixels[i] = Color.TRANSPARENT
+                }
+            }
+            for (y in 0 until renderSize) {
+                val row = y * renderSize
+                for (x in 0 until renderSize) {
+                    val idx = row + x
+                    if (removed[idx]) continue
+                    val p = pixels[idx]
+                    val a = Color.alpha(p)
+                    if (a < 16) continue
+                    val touchesRemoved = (x > 0 && removed[idx - 1]) ||
+                        (x + 1 < renderSize && removed[idx + 1]) ||
+                        (y > 0 && removed[idx - renderSize]) ||
+                        (y + 1 < renderSize && removed[idx + renderSize])
+                    if (touchesRemoved) {
+                        val dist = manhattanRgb(p, pr, pg, pb)
+                        if (dist < 110) {
+                            val factor = ((dist - 24f) / 86f).coerceIn(0f, 1f)
+                            val newAlpha = (a * factor).roundToInt().coerceIn(0, 255)
+                            pixels[idx] = Color.argb(newAlpha, Color.red(p), Color.green(p), Color.blue(p))
+                        }
+                    }
+                }
+            }
+            lightenExposedDarkPixels(pixels, renderSize, forceAllDarkNeutral = false)
+            bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
+            return BitmapDrawable(context.resources, bitmap)
+        }
+
+        bitmap.recycle()
+        return null
+    }
+
+    /**
+     * Clears tiny enclosed background-white pockets (e.g. counters inside letters like 'b', 'o', 'e')
+     * that are predominantly surrounded by dark-neutral pixels so they don't merge into solid white
+     * blobs once the dark lettering is lightened for dark mode.
+     */
+    private fun clearTinyDarkSurroundedLightCounters(
+        pixels: IntArray,
+        size: Int,
+        lightColor: Int,
+        minBound: Int,
+        maxBound: Int,
+    ) {
+        val total = size * size
+        val vpArea = (maxBound - minBound + 1).coerceAtLeast(1).let { it * it }
+        val maxCounterPixels = (vpArea * 0.025f).roundToInt().coerceAtLeast(16)
+        val lr = Color.red(lightColor)
+        val lg = Color.green(lightColor)
+        val lb = Color.blue(lightColor)
+
+        val visited = BooleanArray(total)
+        val queue = IntArray(total)
+
+        for (y in minBound..maxBound) {
+            val row = y * size
+            for (x in minBound..maxBound) {
+                val startIdx = row + x
+                if (visited[startIdx]) continue
+                val sp = pixels[startIdx]
+                if (Color.alpha(sp) < 128 || manhattanRgb(sp, lr, lg, lb) > 34) continue
+
+                var head = 0
+                var tail = 0
+                visited[startIdx] = true
+                queue[tail++] = startIdx
+
+                var borderSamples = 0
+                var darkBorderSamples = 0
+                var touchesTransparent = false
+
+                while (head < tail) {
+                    val idx = queue[head++]
+                    val cx = idx % size
+                    val cy = idx / size
+
+                    fun inspectNeighbor(nx: Int, ny: Int) {
+                        val nIdx = ny * size + nx
+                        val np = pixels[nIdx]
+                        val na = Color.alpha(np)
+                        if (na < 32) {
+                            touchesTransparent = true
+                            return
+                        }
+                        if (manhattanRgb(np, lr, lg, lb) <= 34) {
+                            if (!visited[nIdx]) {
+                                visited[nIdx] = true
+                                queue[tail++] = nIdx
+                            }
+                        } else {
+                            borderSamples++
+                            if (pixelChroma(np) <= 0.18f && pixelLightness(np) <= 0.42f) {
+                                darkBorderSamples++
+                            }
+                        }
+                    }
+
+                    if (cx > 0) inspectNeighbor(cx - 1, cy)
+                    if (cx + 1 < size) inspectNeighbor(cx + 1, cy)
+                    if (cy > 0) inspectNeighbor(cx, cy - 1)
+                    if (cy + 1 < size) inspectNeighbor(cx, cy + 1)
+                }
+
+                if (
+                    !touchesTransparent &&
+                    tail <= maxCounterPixels &&
+                    borderSamples >= 6 &&
+                    darkBorderSamples.toFloat() / borderSamples.toFloat() >= 0.72f
+                ) {
+                    for (k in 0 until tail) {
+                        pixels[queue[k]] = Color.TRANSPARENT
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -634,136 +1055,6 @@ object DarkAdaptiveIconTransformer {
             }
         }
         return true
-    }
-
-    /**
-     * Handles icons whose foreground duplicates a solid uniform brand-colored plate (matching the
-     * adaptive background layer) around a neutral/white glyph (e.g. Bank of Georgia).
-     * Strips the redundant background-colored plate and interior cutouts, de-mattes anti-aliased
-     * transition edges smoothly, and projects the brand color onto the remaining glyph.
-     */
-    private fun extractBgMatchedPlateAndProject(
-        context: Context,
-        fg: Drawable,
-        dominantBgColor: Int,
-        renderSize: Int,
-    ): Drawable? {
-        val bitmap = renderDrawableToSquare(fg, renderSize)
-        val total = renderSize * renderSize
-        val pixels = IntArray(total)
-        bitmap.getPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
-
-        val br = Color.red(dominantBgColor)
-        val bg = Color.green(dominantBgColor)
-        val bb = Color.blue(dominantBgColor)
-        val inset = renderSize / 6
-        val minBound = inset
-        val maxBound = renderSize - 1 - inset
-
-        var visibleTotal = 0
-        var opaqueCount = 0
-        var bgMatchedCount = 0
-        var remainingCount = 0
-        var remainingNeutralCount = 0
-        var remainingWhiteCount = 0
-        var remainingDarkCount = 0
-        var outerBgTouchCount = 0
-
-        for (y in minBound..maxBound) {
-            val row = y * renderSize
-            for (x in minBound..maxBound) {
-                visibleTotal++
-                val idx = row + x
-                val p = pixels[idx]
-                val a = Color.alpha(p)
-                if (a < 48) continue
-                opaqueCount++
-
-                val dist = manhattanRgb(p, br, bg, bb)
-                if (dist <= 45) {
-                    bgMatchedCount++
-                    val touchesTransparent = x == 0 || x == renderSize - 1 || y == 0 || y == renderSize - 1 ||
-                        Color.alpha(pixels[idx - 1]) < 32 ||
-                        Color.alpha(pixels[idx + 1]) < 32 ||
-                        Color.alpha(pixels[idx - renderSize]) < 32 ||
-                        Color.alpha(pixels[idx + renderSize]) < 32
-                    if (touchesTransparent) {
-                        outerBgTouchCount++
-                    }
-                } else {
-                    remainingCount++
-                    val chroma = pixelChroma(p)
-                    val l = pixelLightness(p)
-                    if (chroma <= 0.22f) {
-                        remainingNeutralCount++
-                        if (l >= 0.72f) remainingWhiteCount++
-                        if (l <= 0.30f) remainingDarkCount++
-                    }
-                }
-            }
-        }
-
-        if (opaqueCount == 0 || visibleTotal == 0) {
-            bitmap.recycle()
-            return null
-        }
-
-        val bgMatchRatio = bgMatchedCount.toFloat() / opaqueCount.toFloat()
-        val remainingViewportRatio = remainingCount.toFloat() / visibleTotal.toFloat()
-        val remainingNeutralRatio = if (remainingCount > 0) {
-            remainingNeutralCount.toFloat() / remainingCount.toFloat()
-        } else {
-            0f
-        }
-
-        val isRedundantBrandPlate = bgMatchRatio >= 0.30f &&
-            outerBgTouchCount >= 12 &&
-            remainingViewportRatio in 0.03f..0.65f &&
-            remainingNeutralRatio >= 0.65f
-
-        if (!isRedundantBrandPlate) {
-            bitmap.recycle()
-            return null
-        }
-
-        val boosted = boostBrandColorForDarkPlate(dominantBgColor)
-        val isDarkGlyphOnly = remainingDarkCount > remainingWhiteCount && remainingWhiteCount < remainingCount / 5
-        val targetRefR = if (isDarkGlyphOnly) 0 else 255
-        val targetRefG = if (isDarkGlyphOnly) 0 else 255
-        val targetRefB = if (isDarkGlyphOnly) 0 else 255
-        val fullDist = (abs(targetRefR - br) + abs(targetRefG - bg) + abs(targetRefB - bb)).coerceAtLeast(80)
-
-        for (i in 0 until total) {
-            val p = pixels[i]
-            val a = Color.alpha(p)
-            if (a == 0) continue
-
-            val dist = manhattanRgb(p, br, bg, bb)
-            if (dist <= 45) {
-                pixels[i] = Color.TRANSPARENT
-                continue
-            }
-
-            val chroma = pixelChroma(p)
-            val l = pixelLightness(p)
-            if (chroma > 0.16f && dist < fullDist) {
-                // Smoothly de-matte anti-aliased edge pixels blended between glyph and brand plate.
-                val coverage = ((dist - 45f) / (fullDist - 45f).coerceAtLeast(40f)).coerceIn(0f, 1f)
-                val outAlpha = (a * coverage).roundToInt().coerceIn(0, 255)
-                pixels[i] = (outAlpha shl 24) or (boosted and 0x00FFFFFF)
-            } else if (isDarkGlyphOnly) {
-                val shade = (1.0f - l * 0.25f).coerceIn(0.75f, 1.0f)
-                val rgb = scaleRgb(boosted, shade)
-                pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
-            } else {
-                val shade = (0.65f + 0.35f * l).coerceIn(0.65f, 1.0f)
-                val rgb = scaleRgb(boosted, shade)
-                pixels[i] = (a shl 24) or (rgb and 0x00FFFFFF)
-            }
-        }
-
-        bitmap.setPixels(pixels, 0, renderSize, 0, 0, renderSize, renderSize)
-        return BitmapDrawable(context.resources, bitmap)
     }
 
     /**
@@ -979,7 +1270,11 @@ object DarkAdaptiveIconTransformer {
         val hsl = FloatArray(3)
         ColorUtils.colorToHSL(brandColor, hsl)
         val hue = hsl[0]
-        val sat = min(hsl[1] * 0.45f, 0.38f)
+        // Darkened yellow/orange/olive hues look muddy brown; prefer clean neutral dark charcoal.
+        if (hue in 25f..90f) {
+            return DarkIconPlateDrawable()
+        }
+        val sat = min(hsl[1] * 0.32f, 0.26f)
 
         hsl[0] = hue
         hsl[1] = sat
@@ -1346,6 +1641,10 @@ object DarkAdaptiveIconTransformer {
         val h1 = scratch[0]
         ColorUtils.colorToHSL(c2, scratch)
         val h2 = scratch[0]
+        return hueAngleDistance(h1, h2)
+    }
+
+    private fun hueAngleDistance(h1: Float, h2: Float): Float {
         val diff = abs(h1 - h2)
         return min(diff, 360f - diff)
     }
