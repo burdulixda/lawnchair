@@ -423,6 +423,11 @@
     <string name="themed_icons_no_fallback">No fallback</string>
     <string name="lawnicons_not_installed_description">No supported icon packs</string>
 
+    <string name="dark_icons_title">Dark icons</string>
+    <string name="dark_icons_off_label">Off</string>
+    <string name="dark_icons_auto_label">Follow theme</string>
+    <string name="dark_icons_always_label">Always on</string>
+
     <string name="advanced_icon_settings_title">Advanced icon settings</string>
     <string name="reshape_unthemed_icons_title">Reshape unthemed icons</string>
     <string name="reshape_unthemed_icons_description">By adding a background</string>

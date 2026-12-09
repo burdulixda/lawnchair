@@ -32,6 +32,7 @@ import app.lawnchair.theme.color.ColorOption
 import app.lawnchair.theme.color.ColorStyle
 import app.lawnchair.ui.preferences.LocalIsExpandedScreen
 import app.lawnchair.ui.preferences.LocalPreferenceInteractor
+import app.lawnchair.ui.preferences.components.DarkIconsPreference
 import app.lawnchair.ui.preferences.components.FontPreference
 import app.lawnchair.ui.preferences.components.NavigationActionPreference
 import app.lawnchair.ui.preferences.components.NotificationDotsPreference
@@ -146,6 +147,7 @@ fun GeneralPreferences(modifier: Modifier = Modifier) {
                 destination = GeneralThemedIcons,
                 subtitle = themedIconsSubtitle,
             )
+            DarkIconsPreference()
             NavigationActionPreference(
                 label = stringResource(id = R.string.icon_shape_label),
                 destination = GeneralIconShape(ShapeRoute.APP_SHAPE),
