@@ -19,7 +19,6 @@ import android.content.pm.LauncherApps
 import android.content.pm.PackageItemInfo
 import android.content.pm.PackageManager
 import android.content.res.Resources
-import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.UserHandle
@@ -93,12 +92,17 @@ class LawnchairIconProvider @Inject constructor(
             _themeMap!!
         }
 
-    private fun resolveIconEntry(componentName: ComponentName, user: UserHandle): IconEntry? {
+    private data class ResolvedIconEntry(
+        val entry: IconEntry,
+        val isOverridden: Boolean,
+    )
+
+    private fun resolveIconEntry(componentName: ComponentName, user: UserHandle): ResolvedIconEntry? {
         val componentKey = ComponentKey(componentName, user)
         // first look for user-overridden icon
         val overrideItem = overrideRepo.overridesMap[componentKey]
         if (overrideItem != null) {
-            return overrideItem.toIconEntry()
+            return ResolvedIconEntry(overrideItem.toIconEntry(), isOverridden = true)
         }
 
         // if forced monochrome is enabled, fallback to launcher3 behavior
@@ -110,10 +114,11 @@ class LawnchairIconProvider @Inject constructor(
         // then look for dynamic calendar
         val calendarEntry = iconPack.getCalendar(componentName)
         if (calendarEntry != null) {
-            return calendarEntry
+            return ResolvedIconEntry(calendarEntry, isOverridden = false)
         }
         // finally, look for normal icon
-        return iconPack.getIcon(componentName)
+        val entry = iconPack.getIcon(componentName) ?: return null
+        return ResolvedIconEntry(entry, isOverridden = false)
     }
 
     /**
@@ -151,9 +156,13 @@ class LawnchairIconProvider @Inject constructor(
         val user = UserHandle.getUserHandleForUid(appInfo.uid)
         val componentName = resolveComponentName(info, appInfo, user)
 
-        var iconEntry: IconEntry? = null
-        if (componentName != null) {
-            iconEntry = resolveIconEntry(componentName, user)
+        val resolved = componentName?.let { resolveIconEntry(it, user) }
+        val iconEntry = resolved?.entry
+        val isOverridden = resolved?.isOverridden == true
+
+        // Short-circuit before dark rasterization when a themed icon wins.
+        if (themedIconsEnabled && iconEntry != null) {
+            resolveThemedIcon(packageName, componentName, iconEntry, iconDpi)?.let { return it }
         }
 
         var iconPackEntry = iconEntry
@@ -162,21 +171,26 @@ class LawnchairIconProvider @Inject constructor(
         }
 
         val iconPackIcon = iconPackEntry?.let { iconPackProvider.getDrawable(it, iconDpi, user) }
-        val rawBaseIcon = iconPackIcon ?: super.getIcon(info, appInfo, iconDpi)
-        val isOverridden = componentName != null &&
-            overrideRepo.overridesMap[ComponentKey(componentName, user)] != null
-        val baseIcon = applyDarkIconIfNeeded(
-            drawable = rawBaseIcon,
-            packageName = packageName,
-            iconDpi = iconDpi,
-            isOverridden = isOverridden,
-        )
-
-        if (!themedIconsEnabled || iconEntry == null) {
-            return baseIcon
+        if (iconPackIcon != null) {
+            // Preserve user overrides and third-party icon-pack drawables (including vectors,
+            // adaptive XML packs, and pack clocks) rather than altering pack artwork.
+            val isFromThirdPartyPack = iconPackEntry?.packPackageName?.isNotEmpty() == true
+            if (isOverridden || isFromThirdPartyPack) {
+                return iconPackIcon
+            }
+            return applyDarkIconIfNeeded(iconPackIcon, appInfo, iconDpi)
         }
 
-        return resolveThemedIcon(packageName, componentName, iconEntry, iconDpi) ?: baseIcon
+        // Avoid double-loading ClockDrawableWrapper when Dark Icons is active for the system clock.
+        if (isDarkIconsActive() && !isOverridden && mClock?.packageName == packageName) {
+            loadDarkClockDrawable(appInfo, iconDpi)?.let { return it }
+        }
+
+        val baseIcon = super.getIcon(info, appInfo, iconDpi)
+        if (isOverridden) {
+            return baseIcon
+        }
+        return applyDarkIconIfNeeded(baseIcon, appInfo, iconDpi)
     }
 
     private fun isDarkIconsActive(): Boolean {
@@ -192,18 +206,14 @@ class LawnchairIconProvider @Inject constructor(
 
     private fun applyDarkIconIfNeeded(
         drawable: Drawable,
-        packageName: String,
+        appInfo: ApplicationInfo,
         iconDpi: Int,
-        isOverridden: Boolean,
     ): Drawable {
-        if (!isDarkIconsActive() || isOverridden) {
+        if (!isDarkIconsActive()) {
             return drawable
         }
         if (drawable is ClockDrawableWrapper) {
-            return loadDarkClockDrawable(packageName, iconDpi) ?: drawable
-        }
-        if ((drawable as? ExtendedBitmapDrawable)?.isFromIconPack == true) {
-            return drawable
+            return loadDarkClockDrawable(appInfo, iconDpi) ?: drawable
         }
         return DarkAdaptiveIconTransformer.transform(
             context = context,
@@ -213,15 +223,19 @@ class LawnchairIconProvider @Inject constructor(
         )
     }
 
-    private fun loadDarkClockDrawable(packageName: String, iconDpi: Int): ClockDrawableWrapper? {
+    private fun loadDarkClockDrawable(appInfo: ApplicationInfo, iconDpi: Int): ClockDrawableWrapper? {
         return try {
             val pm = context.packageManager
-            val appInfo = pm.getApplicationInfo(
-                packageName,
-                PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_META_DATA,
-            )
-            val res = pm.getResourcesForApplication(appInfo)
-            ClockDrawableWrapper.forExtras(appInfo.metaData) { resId ->
+            val resolvedAppInfo = if (appInfo.metaData != null) {
+                appInfo
+            } else {
+                pm.getApplicationInfo(
+                    appInfo.packageName,
+                    PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_META_DATA,
+                )
+            }
+            val res = pm.getResourcesForApplication(resolvedAppInfo)
+            ClockDrawableWrapper.forExtras(resolvedAppInfo.metaData) { resId ->
                 val raw = res.getDrawableForDensity(resId, iconDpi, null)
                     ?: throw Resources.NotFoundException("Clock drawable $resId not found")
                 DarkAdaptiveIconTransformer.transformClockAdaptiveIcon(
@@ -230,8 +244,8 @@ class LawnchairIconProvider @Inject constructor(
                     iconDpi = iconDpi,
                 )
             }
-        } catch (t: Throwable) {
-            Log.d(TAG, "Unable to load dark clock drawable for $packageName", t)
+        } catch (e: Exception) {
+            Log.d(TAG, "Unable to load dark clock drawable for ${appInfo.packageName}", e)
             null
         }
     }
@@ -305,6 +319,8 @@ class LawnchairIconProvider @Inject constructor(
             "ti=${prefs.themedIcons.get()}," +
             "dti=${prefs.drawerThemedIcons.get()}," +
             "fm=${prefs.forceIconMonochrome.get()}," +
+            // Included alongside ThemeManager's iconMask so SQLite icon-cache freshness checks
+            // stay consistent across cold starts and theme changes.
             "di=${isDarkIconsActive()}," +
             "ov=$overrideState"
     }

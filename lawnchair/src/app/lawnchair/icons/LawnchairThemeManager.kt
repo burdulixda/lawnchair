@@ -2,6 +2,7 @@ package app.lawnchair.icons
 
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.util.Log
 import app.lawnchair.icons.shape.IconShape
 import app.lawnchair.icons.shape.PathShapeDelegate
@@ -16,6 +17,11 @@ import com.android.launcher3.concurrent.annotations.Ui
 import com.android.launcher3.dagger.ApplicationContext
 import com.android.launcher3.dagger.LauncherAppSingleton
 import com.android.launcher3.graphics.ThemeManager
+import com.android.launcher3.icons.BaseIconFactory
+import com.android.launcher3.icons.BitmapInfo
+import com.android.launcher3.icons.IconThemeController
+import com.android.launcher3.icons.SourceHint
+import com.android.launcher3.icons.ThemedBitmap
 import com.android.launcher3.icons.mono.MonoIconThemeController
 import com.android.launcher3.icons.mono.ThemedIconDrawable
 import com.android.launcher3.util.DaggerSingletonTracker
@@ -56,8 +62,11 @@ constructor(
         prefs1.coloredBackgroundLightness,
         prefs1.forceIconMonochrome,
         prefs1.launcherTheme,
-        prefs1.darkIconsMode,
     )
+
+    // Observed separately from statePrefs1 so switching e.g. Off <-> Follow theme while in Light
+    // mode does not invalidate the icon cache unless the resolved isDarkIconsActive bit flips.
+    private val observedPrefs1 = statePrefs1 + prefs1.darkIconsMode
 
     private val prefListener = PreferenceChangeListener {
         uiExecutor.execute { verifyIconState() }
@@ -66,9 +75,11 @@ constructor(
     @Volatile
     private var isSystemNightMode: Boolean = isNightModeActive(context)
 
-    @Volatile
-    var isDarkIconsActive: Boolean = false
-        private set
+    val isDarkIconsActive: Boolean
+        get() = DarkIconsMode.isActive(
+            mode = prefs1.darkIconsMode.get(),
+            isDarkTheme = resolveIsDarkTheme(),
+        )
 
     override var iconState = parseIconStateV2(null)
 
@@ -116,13 +127,13 @@ constructor(
         }
         displayController.addChangeListener(displayInfoChangeListener)
 
-        statePrefs1.forEach { it.addListener(prefListener) }
+        observedPrefs1.forEach { it.addListener(prefListener) }
 
         lifecycle.addCloseable {
             colorSchemeChangeListener.destroy()
             scope.cancel()
             displayController.removeChangeListener(displayInfoChangeListener)
-            statePrefs1.forEach { it.removeListener(prefListener) }
+            observedPrefs1.forEach { it.removeListener(prefListener) }
         }
     }
 
@@ -176,11 +187,7 @@ constructor(
             } else {
                 ""
             }
-        val darkIconsActive = DarkIconsMode.isActive(
-            mode = prefs1.darkIconsMode.get(),
-            isDarkTheme = resolveIsDarkTheme(),
-        )
-        isDarkIconsActive = darkIconsActive
+        val darkIconsActive = isDarkIconsActive
         val combinedKey = "$appShapeKey:$folderShapeKey:$themedColorsKey:di=$darkIconsActive"
 
         val appShape =
@@ -208,7 +215,38 @@ constructor(
     }
 }
 
+/**
+ * Unwraps [DarkAdaptiveIconDrawable] to its pre-darkened source icon before delegating so forced
+ * monochrome masks are generated from the original artwork rather than the darkened variant.
+ */
+private class UnwrappingIconThemeController(
+    private val delegate: IconThemeController,
+) : IconThemeController by delegate {
+    override fun createThemedBitmap(
+        icon: AdaptiveIconDrawable,
+        info: BitmapInfo,
+        factory: BaseIconFactory,
+        sourceHint: SourceHint?,
+    ): ThemedBitmap? = delegate.createThemedBitmap(
+        icon = (icon as? DarkAdaptiveIconDrawable)?.originalIcon ?: icon,
+        info = info,
+        factory = factory,
+        sourceHint = sourceHint,
+    )
+
+    override fun createThemedAdaptiveIcon(
+        context: Context,
+        originalIcon: AdaptiveIconDrawable,
+        info: BitmapInfo?,
+    ): AdaptiveIconDrawable? = delegate.createThemedAdaptiveIcon(
+        context = context,
+        originalIcon = (originalIcon as? DarkAdaptiveIconDrawable)?.originalIcon ?: originalIcon,
+        info = info,
+    )
+}
+
 // Reuse controllers to allow the equality check in verifyIconState.
 private val MONO_THEME_CONTROLLER = MonoIconThemeController()
-private val FORCED_MONO_THEME_CONTROLLER = MonoIconThemeController(shouldForceThemeIcon = true)
+private val FORCED_MONO_THEME_CONTROLLER: IconThemeController =
+    UnwrappingIconThemeController(MonoIconThemeController(shouldForceThemeIcon = true))
 private const val TAG = "LawnchairThemeManager"
