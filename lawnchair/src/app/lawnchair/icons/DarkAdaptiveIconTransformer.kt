@@ -297,14 +297,20 @@ object DarkAdaptiveIconTransformer {
 
         val renderSize = computeRenderSize(iconDpi)
 
+        // Inverted dark stencil or full-bleed dark foreground (outer viewport border is already
+        // opaque and dark, e.g. a black mask with a colored logo cut out through the middle).
+        if (fgStats.borderOpaqueRatio >= 0.85f && fgStats.borderIsDark) {
+            return adaptive
+        }
+
         // Full-bleed opaque foreground (app baked both background and logo into foreground layer).
         if (fgStats.coverage >= 0.90f && fgStats.borderOpaqueRatio >= 0.85f) {
-            if (fgStats.borderIsDark) return adaptive
             val extracted = extractBakedInPlate(
                 context = context,
                 drawable = fg,
                 renderSize = renderSize,
                 inset = renderSize / 6,
+                bgDominantColor = bgStats?.dominantColor,
             )
             if (extracted != null) {
                 return CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), extracted, mono)
@@ -327,13 +333,14 @@ object DarkAdaptiveIconTransformer {
             BgCategory.NEUTRAL_LIGHT, BgCategory.NEUTRAL_GRAY -> {
                 val darkPlate = DarkIconPlateDrawable()
                 // Also catch adaptive icons with a neutral/white background whose foreground
-                // bakes in a large colored (or white) square plate around the logo.
-                if (fgStats.coverage >= 0.58f) {
+                // bakes in a large square plate (including standard 54/72 = 0.75 asset-studio boxes).
+                if (fgStats.coverage >= 0.52f) {
                     val extracted = extractBakedInPlate(
                         context = context,
                         drawable = fg,
                         renderSize = renderSize,
                         inset = renderSize / 6,
+                        bgDominantColor = effectiveBgStats.dominantColor,
                     )
                     if (extracted != null) {
                         return CustomAdaptiveIconDrawable(darkPlate, extracted, mono)
@@ -361,12 +368,13 @@ object DarkAdaptiveIconTransformer {
                     )
                     CustomAdaptiveIconDrawable(DarkIconPlateDrawable(), projectedFg, mono)
                 } else {
-                    if (fgStats.coverage >= 0.58f) {
+                    if (fgStats.coverage >= 0.52f) {
                         val extracted = extractBakedInPlate(
                             context = context,
                             drawable = fg,
                             renderSize = renderSize,
                             inset = renderSize / 6,
+                            bgDominantColor = effectiveBgStats.dominantColor,
                         )
                         if (extracted != null) {
                             return CustomAdaptiveIconDrawable(
@@ -420,12 +428,13 @@ object DarkAdaptiveIconTransformer {
         }
 
         // Legacy icon with baked-in white or solid/gradient colored square plate.
-        if (stats.coverage >= 0.58f) {
+        if (stats.coverage >= 0.52f) {
             val extracted = extractBakedInPlate(
                 context = context,
                 drawable = drawable,
                 renderSize = innerSize,
                 inset = 0,
+                bgDominantColor = null,
             )
             if (extracted != null) {
                 val fgDrawable = createCenteredInsetDrawable(extracted, LEGACY_VISIBLE_RATIO)
@@ -522,6 +531,7 @@ object DarkAdaptiveIconTransformer {
         drawable: Drawable,
         renderSize: Int,
         inset: Int,
+        bgDominantColor: Int?,
     ): Drawable? {
         val bitmap = renderDrawableToSquare(drawable, renderSize)
         val total = renderSize * renderSize
@@ -607,9 +617,12 @@ object DarkAdaptiveIconTransformer {
         val coverage = opaqueCount.toFloat() / visibleTotal.toFloat()
         val bboxW = if (opaqueCount > 0) (maxX - minX + 1) else 0
         val bboxH = if (opaqueCount > 0) (maxY - minY + 1) else 0
-        val isPlateGeometry = coverage >= 0.58f &&
+        val bboxArea = (bboxW * bboxH).coerceAtLeast(1)
+        val fillRatio = opaqueCount.toFloat() / bboxArea.toFloat()
+        val isPlateGeometry = coverage >= 0.52f &&
             bboxW >= (vpSize * 0.72f) &&
             bboxH >= (vpSize * 0.72f) &&
+            (coverage >= 0.75f || fillRatio >= 0.82f) &&
             perimCount >= 24
 
         if (!isPlateGeometry) {
@@ -825,8 +838,17 @@ object DarkAdaptiveIconTransformer {
             return BitmapDrawable(context.resources, bitmap)
         }
 
-        // Subcase B2: Colorful illustration sitting on a flat uniform pastel/light colored plate.
-        if (uniformPerimRatio >= 0.78f && plateMeanL >= 0.60f) {
+        // Subcase B2: Colorful illustration sitting on a flat uniform pastel/light colored plate,
+        // or on an inset solid box whose color duplicates the adaptive background (box-in-a-box).
+        val duplicatesBgPlate = bgDominantColor != null &&
+            uniformPerimRatio >= 0.82f &&
+            manhattanRgb(
+                plateAvgColor,
+                Color.red(bgDominantColor),
+                Color.green(bgDominantColor),
+                Color.blue(bgDominantColor),
+            ) <= 45
+        if ((uniformPerimRatio >= 0.78f && plateMeanL >= 0.60f) || duplicatesBgPlate) {
             for (i in 0 until total) {
                 if (removed[i]) {
                     pixels[i] = Color.TRANSPARENT
